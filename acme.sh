@@ -14,32 +14,58 @@ trap 'echo -e "\033[0m"; exit 1' INT
 WORK_DIR="/root/xsjca"
 ACME_BIN="/root/.acme.sh/acme.sh"
 
+# ==================== 依赖安装（首次 + 缺啥补啥） ====================
 install_deps(){
     if [ ! -f /root/.xsjca_deps_done ]; then
         green "检测所需依赖..."
         if [ -x "$(command -v apt-get)" ]; then
-            apt update -y && apt install socat cron curl openssl lsof dnsutils tar wget jq -y
+            apt update -y
+            apt install -y socat cron curl openssl lsof dnsutils tar wget jq
         elif [ -x "$(command -v yum)" ]; then
-            yum install epel-release -y
-            yum install socat cronie lsof bind-utils tar wget openssl curl jq -y
+            yum install -y epel-release
+            yum install -y socat cronie curl openssl lsof bind-utils tar wget jq
         elif [ -x "$(command -v dnf)" ]; then
-            dnf install socat cronie lsof bind-utils tar wget openssl curl jq -y
+            dnf install -y socat cronie curl openssl lsof bind-utils tar wget jq
+        fi
+        for pkg in curl openssl lsof socat tar wget; do
+            if ! command -v "$pkg" &>/dev/null; then
+                if [ -x "$(command -v apt-get)" ]; then
+                    apt-get install -y "$pkg" 2>/dev/null || true
+                elif [ -x "$(command -v yum)" ]; then
+                    yum install -y "$pkg" 2>/dev/null || true
+                elif [ -x "$(command -v dnf)" ]; then
+                    dnf install -y "$pkg" 2>/dev/null || true
+                fi
+            fi
+        done
+        if ! command -v dig &>/dev/null; then
+            if [ -x "$(command -v apt-get)" ]; then
+                apt-get install -y dnsutils 2>/dev/null || true
+            elif [ -x "$(command -v yum)" ]; then
+                yum install -y bind-utils 2>/dev/null || true
+            elif [ -x "$(command -v dnf)" ]; then
+                dnf install -y bind-utils 2>/dev/null || true
+            fi
         fi
         touch /root/.xsjca_deps_done
         green "依赖安装完成！"
     fi
-    
-    if [[ -z $(curl -s4m5 icanhazip.com -k) ]]; then
-        yellow "检测到当前 VPS 为纯 IPV6 环境，正在全自动补充 DNS64 解析..."
-        echo -e "nameserver 2a00:1098:2b::1\nameserver 2a00:1098:2b::2\nnameserver 2a01:4f8:c2c:123f::1" > /etc/resolv.conf
+}
+
+# ==================== 纯 IPv6 检测（启动就跑，有 V4 不改） ====================
+check_pure_ipv6(){
+    if [[ -z $(curl -s4m5 icanhazip.com -k 2>/dev/null) ]]; then
+        yellow "检测到VPS为纯IPV6，添加dns64"
+        echo -e "nameserver 2a00:1098:2b::1\nnameserver 2a00:1098:2c::1\nnameserver 2a01:4f8:c2c:123f::1" > /etc/resolv.conf
         sleep 1
+        green "DNS64 已写入 /etc/resolv.conf"
     fi
 }
 
 stop_80_port(){
-    if [[ -n $(lsof -i :80|grep -v "PID") ]]; then
+    if [[ -n $(lsof -i :80 2>/dev/null | grep -v "PID") ]]; then
         yellow "检测到 80 端口被占用，正在前台执行强制释放..."
-        lsof -i :80|grep -v "PID"|awk '{print "kill -9",$2}'|sh
+        lsof -i :80 | grep -v "PID" | awk '{print "kill -9",$2}' | sh
         green " 80 端口释放完毕。"
         sleep 1
     fi
@@ -86,8 +112,8 @@ archive_and_display_output(){
 }
 
 get_local_ips(){
-    v4_local=$(curl -s4m5 icanhazip.com -k)
-    v6_local=$(curl -s6m5 icanhazip.com -k)
+    v4_local=$(curl -s4m5 icanhazip.com -k 2>/dev/null)
+    v6_local=$(curl -s6m5 icanhazip.com -k 2>/dev/null)
     if [[ -n $v4_local && -n $v6_local ]]; then
         vpsip="$v4_local 和 $v6_local"
     else
@@ -103,6 +129,10 @@ show_cert_list(){
     $ACME_BIN --list
     echo
 }
+
+# ==================== 启动时执行 ====================
+install_deps
+check_pure_ipv6
 
 # ==================== 主菜单 ====================
 while true; do
@@ -127,7 +157,6 @@ done
 
 case "$NumberInput" in
     1|2|3)
-        install_deps
         get_local_ips
         readp "请输入注册邮箱 (直接回车全自动生成8位随机Gmail): " INPUT_EMAIL
         if [ -z "$INPUT_EMAIL" ]; then
@@ -143,9 +172,29 @@ esac
 
 case "$NumberInput" in
     1 )  # 域名证书
+        yellow "当前 VPS IP：${vpsip}"
         readp "请输入解析完成的域名: " DOMAIN
         [[ -z "$DOMAIN" ]] && red "域名不能为空！" && exit 1
-        green "开始申请域名证书..."
+        
+        green "已输入的域名: ${DOMAIN}"
+        
+        domain_ip=$(dig +short "$DOMAIN" A 2>/dev/null | head -n1)
+        if [[ -z "$domain_ip" ]]; then
+            domain_ip=$(dig +short "$DOMAIN" AAAA 2>/dev/null | head -n1)
+        fi
+        
+        if [[ -n "$domain_ip" ]]; then
+            yellow "当前域名解析到的IP地址：${domain_ip}"
+            
+            if [[ "$vpsip" == *"$domain_ip"* ]] || [[ "$domain_ip" == *"$v4_local"* ]] || [[ "$domain_ip" == *"$v6_local"* ]]; then
+                green "IP匹配正确，申请证书开始…………"
+            else
+                yellow "警告：域名解析的IP与当前VPS IP似乎不匹配，继续尝试申请..."
+            fi
+        else
+            yellow "未能解析到域名IP，继续尝试申请..."
+        fi
+        
         $ACME_BIN --set-default-ca --server letsencrypt
         if [[ "$DOMAIN" == *:* ]]; then
             $ACME_BIN --issue -d "$DOMAIN" --standalone -k ec-256 --listen-v6 --force --insecure
