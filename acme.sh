@@ -95,7 +95,7 @@ archive_and_display_output(){
         crontab /tmp/cron.tmp && rm -f /tmp/cron.tmp
         
         local cert_type="域名证书"
-        [[ "$NumberInput" == "2" ]] && cert_type="IP证书"
+        [[ "$NumberInput" == "1" ]] && cert_type="IP证书"
         
         echo
         green "${cert_type}申请成功或已存在！${cert_type}（cert.crt）和密钥（private.key）已保存到 ${target_path} 文件夹内"
@@ -140,8 +140,8 @@ while true; do
     echo "=================================================="
     green "          KogamiAkira证书申请脚本"
     echo "=================================================="
-    yellow " 1. 申请域名证书(需域名)"
-    yellow " 2. 申请IP证书(无需域名)"
+    yellow " 1. 申请IP证书(无需域名)"
+    yellow " 2. 申请域名证书(需域名)"
     yellow " 3. DNS API模式申请证书（需域名、ID、Key）"
     yellow " 4. 查询已申请成功的域名及自动续期时间点"
     yellow " 5. 手动一键证书续期"
@@ -171,7 +171,20 @@ case "$NumberInput" in
 esac
 
 case "$NumberInput" in
-    1 )  # 域名证书
+    1 )  # IP证书
+        yellow "VPS本地的IP：${vpsip}"
+        readp "请输入申请IP证书的IP【格式：IPV4或者IPV6或者IPV4 IPV6，回车跳过使用${v4_local:-$v6_local}】: " INPUT_IP
+        TARGET_IP=${INPUT_IP:-${v4_local:-$v6_local}}
+        green "开始申请IP证书（使用LetsEncrypt）..."
+        if [[ "$TARGET_IP" == *:* ]]; then
+            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --listen-v6 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure
+        else
+            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure
+        fi
+        [ $? -eq 0 ] && archive_and_display_output "$TARGET_IP"
+        ;;
+        
+    2 )  # 域名证书
         yellow "当前 VPS IP：${vpsip}"
         readp "请输入解析完成的域名: " DOMAIN
         [[ -z "$DOMAIN" ]] && red "域名不能为空！" && exit 1
@@ -202,19 +215,6 @@ case "$NumberInput" in
             $ACME_BIN --issue -d "$DOMAIN" --standalone -k ec-256 --force --insecure
         fi
         [ $? -eq 0 ] && archive_and_display_output "$DOMAIN"
-        ;;
-        
-    2 )  # IP证书
-        yellow "VPS本地的IP：${vpsip}"
-        readp "请输入申请IP证书的IP【格式：IPV4或者IPV6或者IPV4 IPV6，回车跳过使用${v4_local:-$v6_local}】: " INPUT_IP
-        TARGET_IP=${INPUT_IP:-${v4_local:-$v6_local}}
-        green "开始申请IP证书（使用LetsEncrypt）..."
-        if [[ "$TARGET_IP" == *:* ]]; then
-            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --listen-v6 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure
-        else
-            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure
-        fi
-        [ $? -eq 0 ] && archive_and_display_output "$TARGET_IP"
         ;;
         
     3 )  # DNS API
