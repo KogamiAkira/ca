@@ -62,13 +62,48 @@ check_pure_ipv6(){
     fi
 }
 
-stop_80_port(){
-    if [[ -n $(lsof -i :80 2>/dev/null | grep -v "PID") ]]; then
-        yellow "检测到 80 端口被占用，正在前台执行强制释放..."
-        lsof -i :80 | grep -v "PID" | awk '{print "kill -9",$2}' | sh
-        green " 80 端口释放完毕。"
-        sleep 1
+port80_pid(){
+    lsof -ti :80 -sTCP:LISTEN 2>/dev/null | head -n1
+}
+
+port80_owner(){
+    local pid
+    pid=$(port80_pid)
+    [ -z "$pid" ] && return 0
+    ps -p "$pid" -o comm= 2>/dev/null | head -n1
+}
+
+detect_reload_cmd(){
+    if systemctl is-active --quiet nginx 2>/dev/null; then
+        echo "systemctl reload nginx"
+    elif systemctl is-active --quiet apache2 2>/dev/null; then
+        echo "systemctl reload apache2"
+    elif systemctl is-active --quiet httpd 2>/dev/null; then
+        echo "systemctl reload httpd"
+    elif systemctl is-active --quiet caddy 2>/dev/null; then
+        echo "systemctl reload caddy"
+    else
+        echo "true"
     fi
+}
+
+prepare_80_hooks(){
+    ACME_HOOKS=()
+    local owner service
+    owner=$(port80_owner)
+    [ -z "$owner" ] && return 0
+    case "$owner" in
+        nginx) service="nginx" ;;
+        apache2) service="apache2" ;;
+        httpd) service="httpd" ;;
+        caddy) service="caddy" ;;
+        *)
+            red "80端口被 $owner 占用，无法自动处理。请使用菜单3的DNS API模式。"
+            return 1
+            ;;
+    esac
+    ACME_HOOKS=(--pre-hook "systemctl stop $service" --post-hook "systemctl start $service")
+    yellow "80端口由 $service 占用，申请时会临时停止，申请结束后自动启动。"
 }
 
 init_acme_core(){
@@ -82,16 +117,19 @@ archive_and_display_output(){
     local name=$1
     local target_path="${WORK_DIR}/${name}"
     mkdir -p "$target_path"
+    local reload_cmd
+    reload_cmd=$(detect_reload_cmd)
     $ACME_BIN --install-cert -d "$name" --ecc \
         --key-file "${target_path}/private.key" \
-        --fullchain-file "${target_path}/cert.crt"
+        --fullchain-file "${target_path}/cert.crt" \
+        --reloadcmd "$reload_cmd"
         
     if [[ -s "${target_path}/cert.crt" && -s "${target_path}/private.key" ]]; then
         chmod 600 "${target_path}/private.key"
         chmod 644 "${target_path}/cert.crt"
         
         crontab -l 2>/dev/null | grep -v 'acme.sh --cron' > /tmp/cron.tmp
-        echo "0 0 * * * bash /root/.acme.sh/acme.sh --cron -f >/dev/null 2>&1" >> /tmp/cron.tmp
+        echo "0 0 * * * bash /root/.acme.sh/acme.sh --cron >/dev/null 2>&1" >> /tmp/cron.tmp
         crontab /tmp/cron.tmp && rm -f /tmp/cron.tmp
         
         local cert_type="域名证书"
@@ -140,9 +178,9 @@ while true; do
     echo "=================================================="
     green "          KogamiAkira证书申请脚本"
     echo "=================================================="
-    yellow " 1. 申请IP证书(无需域名)"
-    yellow " 2. 申请域名证书(需域名)"
-    yellow " 3. DNS API模式申请证书（需域名、ID、Key）"
+    yellow " 1. 申请IP证书(80被占用会自动停/起 Web 服务)"
+    yellow " 2. 申请域名证书(80被占用会自动停/起 Web 服务)"
+    yellow " 3. DNS API模式申请证书(不占用80，推荐)"
     yellow " 4. 查询已申请成功的域名及自动续期时间点"
     yellow " 5. 手动一键证书续期"
     yellow " 6. 删除证书并卸载一键ACME证书申请脚本"
@@ -166,7 +204,6 @@ case "$NumberInput" in
             Aemail="$INPUT_EMAIL"
         fi
         init_acme_core "$Aemail"
-        stop_80_port
         ;;
 esac
 
@@ -176,10 +213,11 @@ case "$NumberInput" in
         readp "请输入申请IP证书的IP【格式：IPV4或者IPV6或者IPV4 IPV6，回车跳过使用${v4_local:-$v6_local}】: " INPUT_IP
         TARGET_IP=${INPUT_IP:-${v4_local:-$v6_local}}
         green "开始申请IP证书（使用LetsEncrypt）..."
+        prepare_80_hooks || exit 1
         if [[ "$TARGET_IP" == *:* ]]; then
-            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --listen-v6 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure
+            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --listen-v6 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure "${ACME_HOOKS[@]}"
         else
-            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure
+            $ACME_BIN --issue -d "$TARGET_IP" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived --days 3 --force --insecure "${ACME_HOOKS[@]}"
         fi
         [ $? -eq 0 ] && archive_and_display_output "$TARGET_IP"
         ;;
@@ -209,10 +247,11 @@ case "$NumberInput" in
         fi
         
         $ACME_BIN --set-default-ca --server letsencrypt
+        prepare_80_hooks || exit 1
         if [[ "$DOMAIN" == *:* ]]; then
-            $ACME_BIN --issue -d "$DOMAIN" --standalone -k ec-256 --listen-v6 --force --insecure
+            $ACME_BIN --issue -d "$DOMAIN" --standalone -k ec-256 --listen-v6 --force --insecure "${ACME_HOOKS[@]}"
         else
-            $ACME_BIN --issue -d "$DOMAIN" --standalone -k ec-256 --force --insecure
+            $ACME_BIN --issue -d "$DOMAIN" --standalone -k ec-256 --force --insecure "${ACME_HOOKS[@]}"
         fi
         [ $? -eq 0 ] && archive_and_display_output "$DOMAIN"
         ;;
@@ -276,7 +315,6 @@ case "$NumberInput" in
             red "未安装 acme.sh！" && exit 1
         fi
         green "正在手动一键证书续期..."
-        stop_80_port
         $ACME_BIN --cron -f
         green "证书续期完成！"
         ;;
